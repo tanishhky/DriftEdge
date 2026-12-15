@@ -1,231 +1,161 @@
-# DriftEdge
+<p align="center">
+  <a href="https://www.tanishkyadav.me/projects/driftedge"><img src=".github/readme/banner.svg" width="100%" alt="DriftEdge. Prediction-market contracts as binary options: probability paths, flow anomalies and Kelly sizing on a calibrated win probability. The price is never mistaken for the probability."></a>
+</p>
 
-![tests](https://github.com/tanishhky/DriftEdge/actions/workflows/tests.yml/badge.svg)
+<p align="center">
+  <a href="https://github.com/tanishhky/DriftEdge/actions/workflows/tests.yml"><img src="https://github.com/tanishhky/DriftEdge/actions/workflows/tests.yml/badge.svg" alt="tests"></a>
+  <img src="https://img.shields.io/static/v1?label=python&message=3.9%2B&color=2A2140&labelColor=0B0A11&style=flat-square" alt="Python 3.9+">
+  <img src="https://img.shields.io/static/v1?label=venues&message=Polymarket%20%2B%20Kalshi&color=2A2140&labelColor=0B0A11&style=flat-square" alt="Venues: Polymarket and Kalshi">
+  <img src="https://img.shields.io/static/v1?label=trading&message=paper%20only&color=2A2140&labelColor=0B0A11&style=flat-square" alt="Paper trading only">
+  <a href="https://www.tanishkyadav.me/projects/driftedge"><img src="https://img.shields.io/static/v1?label=project%20page&message=tanishkyadav.me&color=BF8A24&labelColor=0B0A11&style=flat-square" alt="Project page"></a>
+</p>
 
-**Project page:** [tanishkyadav.me/projects/driftedge](https://www.tanishkyadav.me/projects/driftedge)
+<p align="center">
+  <b><a href="https://www.tanishkyadav.me/projects/driftedge">Project page</a></b> ·
+  <a href="./docs/research/architecture.md">Architecture</a> ·
+  <a href="./docs/research/papers.md">Bibliography</a> ·
+  <a href="#the-path-trade-in-math">The math</a>
+</p>
 
-**A free, open research platform for prediction markets: probability-path inference, flow-anomaly detection, Kelly-sized path trades.**
+DriftEdge studies prediction markets the way [PinSight](https://github.com/tanishhky/PinSight) studies 0DTE options. A prediction-market contract is a binary option whose price is the market's implied probability, so most of the options toolkit carries over (flow detection, microstructure, Kelly sizing), plus what is unique to these markets: **the probability path through time**.
 
-DriftEdge studies prediction markets the way [PinSight](https://github.com/tanishhky/PinSight) studies 0DTE options. The thesis: a prediction market contract is a binary option whose price equals its implied probability. We can therefore reuse most of the options-market machinery (flow detection, microstructure analysis, Kelly sizing) and add what's unique to prediction markets — **the probability path through time**.
+**The hypothesis it tests:** a contract bought inside an entry band and sold at a target *before* the event resolves earns the path move without carrying the event's coin flip. Both ends are observable in the market, so the trade's variance is measurable. Whether such paths are predictable is the open question; **no trading performance is claimed**, and the engineering and the audit discipline are the point.
 
-The trade we are trying to find:
+<p align="center"><img src=".github/readme/stats.svg" width="100%" alt="DriftEdge in numbers: 64 tests with continuous integration; markets polled every 5 minutes and top orderbooks every 30 seconds; zero size for any bet with no evidence of edge; two venues in one schema."></p>
 
-> Buy at implied probability **0.36**, exit at **0.60**, *before* the event resolves.
+## How it works
 
-That's a 24-cent move on a 36-cent ticket (+67% return) without taking event variance. Compared to holding to resolution, exiting early reduces variance dramatically and improves Sharpe — at the cost of giving up the rest of the upside.
+<p align="center"><img src=".github/readme/pipeline.svg" width="100%" alt="Pipeline: ingest Polymarket and Kalshi, normalize, calibrate a win probability, size with quarter Kelly, run the paper race. Price is not probability: Kelly takes an explicit estimate and every read is filtered to as_of_ts."></p>
 
----
+**Price is not probability (ADR 0003).** The market price `c` and the estimated probability `p` are separate variables in every signature, and the Kelly functions require an explicit `p`; they never default to `c`.
 
-## Status
+**No lookahead (ADR 0004).** Every function that reads history takes an explicit `as_of_ts` and filters to `snapshot_ts <= as_of_ts`; position math asserts `book.snapshot_ts <= as_of_ts`. `tests/test_paper_no_lookahead.py` proves decisions are unchanged when future data is injected.
 
-**Shipped:** Polymarket **and Kalshi** ingestion, normalized Parquet persistence, continuous polling daemon, and a paper-trading engine with strict no-lookahead enforcement (ADR 0004). The active race is **three paper traders** on $10,000 bankrolls: **Kelly** (sized on an empirically calibrated win probability), **Equal-Wt**, and **VolHarvest** (an underdog-YES + synthetic-NO hedge agent). Vol-Wt and Resolution were retired on 2026-07-04 after replay audits (see below). Separately there is **Kuber**, a sixth, Kalshi-only, real-money-capable meta-agent (four sleeves; cut into its own repo at [Kuber](https://github.com/tanishhky/Kuber)).
+**Calibrated Kelly.** Kelly sizes on an empirical-Bayes win probability (`calibration.py`). The prior is the gambler's-ruin probability that a driftless price hits the target before the stop, `p0 = (c - S) / (T - S)`. Under that prior Kelly's expected value is exactly zero, so with no evidence of edge the sizer does not bet. Realized closed trades near the same entry price update the estimate, and payoffs are shrunk toward realized returns because binary markets gap through stops.
 
-> **Status notes (2026-06):**
-> - **Resolution is quarantined** (default off, `DRIFTEDGE_RESOLUTION_ENABLED=0`). An audit found it had no edge: it bought YES on any market with ask in `[0.25, 0.50]` near resolution with no probability estimate (price != probability) and bled. Re-enable only with a real `p_estimate`.
-> - **Daemon stability fixed.** A `liquidity`-sort KeyError could brick the poll loop into a do-nothing spin, and resolved-market orderbooks were re-requested forever (a 404 storm that dragged cadence). Both fixed; a one-sided-book guard and per-tick visibility were added.
-> - **Classifier cache hardened.** The market-category cache now writes atomically and self-heals: a corrupt `market_categories.parquet` (e.g. a write interrupted by a restart) is quarantined and rebuilt instead of throwing `ArrowInvalid` every tick, and a schema guard prevents the recurring `KeyError: 'market_id'` on a partially-written frame.
-> - The embedded Kuber 4th sleeve was renamed `volharvest` -> `halfkelly` (it never ran the hedge logic). Paper ledgers were reset after these fixes, so equity curves start fresh.
->
-> **Status notes (2026-07-04):**
-> - **Kelly now sizes on an empirical-Bayes win probability** (`calibration.py`), replacing the hardcoded `p_estimated = 0.45`, which asserted a flat 45% win rate while the realized hit rate was about 30-37%. The prior is the gambler's-ruin probability that a driftless price hits the target before the stop, `p0 = (c - S) / (T - S)`; under that prior Kelly's expected value is exactly zero, so with no evidence of edge the sizer does not bet. Realized closed trades near the same entry price update the estimate, and payoffs are shrunk toward realized returns because binary markets gap through stops.
-> - **Vol-Wt retired:** its trade record was identical to Equal-Wt (the inverse-sigma scale always saturated the caps). **Resolution retired permanently.** `driftedge retire-trader` liquidates open positions.
-> - **Venue-outcome settlement** (`settlement.py`) closes positions stuck on resolved markets whose orderbooks no longer exist.
+## The paper-trading race
 
-**Known v0 limitation:** entry/target/stop thresholds (`[0.30, 0.40]` entry, `0.60` target, `0.20` stop) are currently **hardcoded**, not computed from market statistics. The proper version (per-market confidence intervals from observed price history) is on the roadmap. See ADR 0003 for the price-vs-probability discipline that keeps this swap clean.
-
-**Operationally:** the project lives at `~/Documents/SecondBrain/GitHub/DriftEdge/`. A `KeepAlive` launchd job polls Polymarket continuously (markets every 5 min, top-20 orderbooks every 30 s) and runs paper decisions on every tick.
-
-## What's wired up today
-
-| Component | Status |
-|---|---|
-| `driftedge ping` / `fetch-markets` / `fetch-orderbook` / `paper-tick` / `poll` | shipped |
-| Polymarket adapter (Gamma + CLOB read endpoints, no auth required) | shipped |
-| Kalshi adapter (REST v2 read methods + RSA-PSS signing) | shipped, **wired into polling** |
-| Normalization layer (uniform DataFrame schema across venues) | shipped |
-| Parquet persistence (markets snapshots, orderbook snapshots, trades) | shipped |
-| Continuous polling daemon (launchd KeepAlive; spin-brick + 404-storm fixed) | shipped |
-| Paper-trading engine, lookahead-safe by construction | shipped |
-| 3-trader race (Kelly + Equal + VolHarvest) | shipped (Vol-Wt and Resolution retired 2026-07-04) |
-| Empirical-Bayes win-probability calibration for Kelly | shipped |
-| Venue-outcome settlement for stuck positions | shipped |
-| Kuber meta-agent (6th, Kalshi-only, real-money-capable) | shipped (own repo) |
-| Per-trader portfolio state (bankroll, cash, exposure, drawdown, peak equity) | shipped |
-| Near-resolution-market filter in polling loop | shipped |
-| Skip-on-resolution-window in `should_open` | shipped |
-| Path engine (logit drift + vol features) | planned (M2) |
-| Flow engine (OB imbalance, volume z-scores) | planned (M3) |
-| Computed entry/target/stop from market history | planned |
-| Cross-venue arbitrage (Polymarket ↔ Kalshi) | planned (M6) |
-
-## The paper-trading horse race
-
-Independent agents operate on the same world state but with different sizing or strategy logic. Each gets a $10,000 paper bankroll. Kelly and Equal-Wt share the same entry/exit triggers; VolHarvest runs its own logic. Retired traders are listed for the record.
+Agents act on the same world state with different sizing or strategy logic, each on a $10,000 paper bankroll. Kelly and Equal-Wt share entry and exit triggers; VolHarvest runs its own logic.
 
 | Trader | Rule |
 |---|---|
-| **Kelly** | Quarter-Kelly on an empirical-Bayes win probability (gambler's-ruin prior, updated by realized trades near the same entry price). No evidence of edge means no bet. Swapping in path-engine output later is still a one-line change. |
-| **Equal-Wt** | Fixed 2 % of bankroll per position (max single exposure cap). The "naive diversifier" baseline. |
-| **Vol-Wt** (retired) | Inverse-Bernoulli-stddev weighted. Retired 2026-07-04: the scale always saturated the caps, so its trades were identical to Equal-Wt. |
-| **VolHarvest** | Underdog-YES leg + an opportunistic synthetic-NO hedge; harvests intra-market path variance. Carries no directional stop. |
-| **Resolution** (retired) | Hold-to-binary near resolution. Retired permanently 2026-07-04: no edge in audit (it bought on price alone, with no probability estimate). |
+| **Kelly** | Quarter Kelly on the empirical-Bayes win probability. No evidence of edge means no bet. |
+| **Equal-Wt** | Fixed 2% of bankroll per position: the naive diversifier baseline. |
+| **VolHarvest** | Underdog YES leg plus an opportunistic synthetic-NO hedge; harvests intra-market path variance, with no directional stop. |
+| Vol-Wt (retired 2026-07-04) | Inverse Bernoulli-deviation weights; the scale always hit the caps, so its trades matched Equal-Wt. |
+| Resolution (retired 2026-07-04) | Hold to resolution; an audit found no edge, because it bought on price alone with no probability estimate. |
 
-Shared caps on the sizers: 2 % per position, 50 % aggregate exposure, $5 min trade. A sixth agent, **Kuber** (Kalshi-only, real-money-capable, four sleeves), lives in its own repo.
+Shared caps: 2% per position, 50% aggregate exposure, $5 minimum trade. A separate Kalshi-only agent, Kuber, lives in its own private repository.
 
-## No-lookahead enforcement (ADR 0004)
+**Known v0 limitation:** entry, target and stop (`[0.30, 0.40]` entry, `0.60` target, `0.20` stop) are hardcoded, not computed from market statistics. Per-market intervals from observed price history are on the roadmap, and the price-versus-probability discipline keeps that swap clean.
 
-Every function that reads historical data takes an explicit `as_of_ts` parameter and filters reads to `snapshot_ts <= as_of_ts`. Position math asserts `book.snapshot_ts <= as_of_ts`. `tests/test_paper_no_lookahead.py` proves invariance under future-data injection (5/5 tests passing).
+<details>
+<summary><b>Audit log</b> (June and July 2026)</summary>
 
-## Install / install autorun
+- **Resolution trader quarantined, then retired.** It bought YES on any market with an ask in `[0.25, 0.50]` near resolution, with no probability estimate, and bled.
+- **Daemon stability.** A `liquidity`-sort `KeyError` could trap the poll loop in a do-nothing spin, and resolved markets' orderbooks were requested forever (a 404 storm that slowed every tick). Both fixed; a one-sided-book guard and per-tick visibility were added.
+- **Classifier cache.** The market-category cache now writes atomically and heals itself: a corrupt `market_categories.parquet` is quarantined and rebuilt, and a schema guard prevents the `KeyError: 'market_id'` on a partly written frame.
+- **Kelly calibration.** The hardcoded `p_estimated = 0.45` asserted a flat 45% win rate while realized hit rates ran about 30-37%; it is replaced by the empirical-Bayes estimate above.
+- **Venue-outcome settlement** (`settlement.py`) closes positions stuck on resolved markets whose orderbooks no longer exist.
+- Paper ledgers were reset after these fixes, so equity curves start fresh.
 
-```
-cd ~/Documents/SecondBrain/GitHub/DriftEdge
-python3 -m venv .venv
-.venv/bin/pip install -e .
-./scripts/launchd/install.sh    # starts continuous poll daemon
-```
+</details>
 
-## Why this works in theory
-
-1. **Prices are probabilities.** Unlike options, where the implied distribution has to be extracted via Breeden–Litzenberger, in prediction markets the implied probability *is* the price. Inference collapses; what remains is detecting whether the path is favorable.
-2. **Time-series of `p_t` is informative.** Recent literature (e.g., Bayesian inverse formulations, 2026) shows that price-volume histories let us identify latent trader types and predict future drift.
-3. **News flow has visible footprints.** Polls, earnings, sports stats, court rulings — every information event shows up in the orderbook before it shows up in the marginal price. The flow engine catches this.
-4. **Exit early ⇒ no event risk.** A 0.36 → 0.60 trade has finite, measurable variance because both endpoints are observable in the market. A 0.36 → resolution trade adds an event coin flip on top.
-
-## Why this works in the market
-
-- **Path-dependence is documented** (Path Dependence in AMM-Based Markets, arXiv 2503.00201). Even for CLOB markets, microstructure leaves footprints in the orderbook.
-- **Price shocks persist for weeks** (How Manipulable Are Prediction Markets?, arXiv 2503.03312) — meaning informed flow doesn't get arbitraged away instantly.
-- **Favorite-longshot bias** (sports betting + politics) shows the market is not uniformly calibrated; structural mispricings exist.
-
-## Architecture (planned)
-
-```
-                ┌──────────────────────────────────────────┐
-                │            Data Ingestion Layer          │
-                │   Polymarket CLOB · Gamma · Data API     │
-                │   (read endpoints: no API key needed)    │
-                └────────────────────┬─────────────────────┘
-                                     │
-                ┌────────────────────▼─────────────────────┐
-                │       Storage (Parquet, typed schemas)   │
-                │   trades / books / markets-metadata      │
-                └─────┬──────────────┬──────────────┬──────┘
-                      │              │              │
-        ┌─────────────▼────┐ ┌───────▼────────┐ ┌───▼───────────┐
-        │  Path Engine     │ │  Flow Engine   │ │ Sizing Engine │
-        │  · price drift   │ │  · vol spikes  │ │ · Kelly       │
-        │  · momentum      │ │  · OB imbalance│ │ · fractional  │
-        │  · realized vol  │ │  · large trades│ │ · slippage    │
-        │  · path features │ │  · x-market    │ │ · fees        │
-        └─────────────┬────┘ └────────┬───────┘ └───────┬───────┘
-                      │               │                 │
-                ┌─────▼───────────────▼─────────────────▼─────┐
-                │           Signal & Decision Layer           │
-                │  · entry: low-p + flow agreement            │
-                │  · exit: target hit OR flow reverses        │
-                │  · stop: path-low + flow neutral            │
-                └──────────────────────┬──────────────────────┘
-                                       │
-                ┌──────────────────────▼──────────────────────┐
-                │   Output: logs, alerts, CLI (web later)     │
-                └─────────────────────────────────────────────┘
-```
-
-## Research foundation
-
-See `docs/research/papers.md` for the annotated bibliography. Key threads:
-
-| Theme | Anchor |
+| Component | Status |
 |---|---|
-| Prediction-market efficiency | Wolfers & Zitzewitz (2004) — NBER |
-| Manipulation persistence | Anonymous (2025), arXiv 2503.03312 — shocks visible 60 days |
-| Path-dependence in microstructure | Anonymous (2025), arXiv 2503.00201 |
-| Bayesian price-volume inverse | Anonymous (2026), arXiv 2601.18815 |
-| Kelly criterion for binary outcomes | Application to Prediction Markets (arXiv 2412.14144) |
-| Favorite-longshot bias | Levitt (2004); Whelan (2024) |
-| Order book information content | Anonymous, arXiv 1609.03471 |
-| LMSR mechanism (legacy) | Hanson (2003) |
-| CLOB microstructure | SoK: Decentralized Prediction Markets (2025), arXiv 2510.15612 |
+| `driftedge ping`, `fetch-markets`, `fetch-orderbook`, `paper-tick`, `poll` | shipped |
+| Polymarket adapter (Gamma and CLOB read endpoints, no auth) | shipped |
+| Kalshi adapter (REST v2 reads, RSA-PSS signing), wired into polling | shipped |
+| Normalized schema across venues, Parquet persistence | shipped |
+| Continuous polling daemon (launchd KeepAlive) | shipped |
+| Paper-trading engine, lookahead-safe by construction | shipped |
+| Empirical-Bayes calibration, venue-outcome settlement | shipped |
+| Per-trader portfolio state (bankroll, cash, exposure, drawdown, peak) | shipped |
+| Near-resolution filter in polling and in `should_open` | shipped |
+| Path engine (logit drift and volatility features) | planned |
+| Flow engine (orderbook imbalance, volume z-scores) | planned |
+| Entry, target and stop computed from market history | planned |
+| Cross-venue arbitrage, Polymarket against Kalshi | planned |
+
+## The path trade in math
+
+For a YES contract bought at price `c` with estimated probability `p`:
+
+- **Kelly fraction:** `f* = (p - c) / (1 - c)`, different from sports Kelly because of the unit payoff.
+- **Expected log growth:** `g(f*) = p·log(1 + f*·(1 - c)/c) + (1 - p)·log(1 - f*)`.
+- **Fractional Kelly (default):** `f = 0.25 · f*`, which keeps most of the long-run growth for a fraction of the variance.
+
+A path-favorable trade needs `p - c` above a threshold, recent momentum that agrees (the price rising, not falling into the entry), and confirming flow (volume up, orderbook imbalance toward YES).
+
+## Why it might work
+
+1. **Prices are probabilities.** Unlike options, where the density has to be extracted, the implied probability *is* the price. What remains is whether the path is favorable.
+2. **The price path is informative.** Recent work on price-volume histories identifies latent trader types and predicts drift (arXiv 2601.18815).
+3. **News leaves footprints.** Polls, earnings, rulings and stats show up in the orderbook before the marginal price.
+4. **Shocks persist and calibration is uneven.** Price shocks stay visible for weeks (arXiv 2503.03312), path dependence is documented (arXiv 2503.00201), and the favorite-longshot bias shows the market is not uniformly calibrated.
 
 ## Data sources
 
-Two co-equal free sources from M1, both with auth-free read endpoints:
+Both venues serve public read endpoints; auth is needed only to trade.
 
-### Polymarket
-- **CLOB API** (`https://clob.polymarket.com`) — orderbook, prices, spreads, trades
-- **Gamma API** (`https://gamma-api.polymarket.com`) — market metadata, events, descriptions
-- **Data API** — aggregated analytics
-- Auth required *only* for placing orders. Reads are fully open.
-- Official `py-clob-client` Python wrapper.
+| Venue | Endpoints | Notes |
+|---|---|---|
+| Polymarket | CLOB `clob.polymarket.com` (books, prices, trades), Gamma `gamma-api.polymarket.com` (metadata), Data API | `py-clob-client` wrapper |
+| Kalshi | REST v2 `api.elections.kalshi.com/trade-api/v2`, demo sandbox `demo-api.kalshi.co` | CFTC-regulated, USD; 30 req/s public, 10 req/s authenticated |
 
-### Kalshi
-- **REST v2** (`https://api.elections.kalshi.com/trade-api/v2`) — markets, events, orderbook, series, prices
-- **Demo sandbox** (`https://demo-api.kalshi.co`) for testing
-- Auth required *only* for trading. Read endpoints are public — no key needed.
-- CFTC-regulated US exchange, USD-denominated.
-- Rate limits: 30 req/sec public, 10 req/sec authenticated.
+## Install
 
-Both work the same way from M1: pull market lists, snapshot orderbooks, archive trade tape. The adapter pattern keeps engine code identical regardless of source — cross-market arbitrage (M6) becomes a natural product of having both.
+```bash
+git clone https://github.com/tanishhky/DriftEdge.git
+cd DriftEdge
+python3 -m venv .venv
+.venv/bin/pip install -e .
+./scripts/launchd/install.sh       # optional: the continuous poll daemon
+```
 
-See `docs/research/data_sources.md` for the full adapter plan.
+The daemon polls markets every 5 minutes and the top-20 orderbooks every 30 seconds, and runs paper decisions on every tick.
 
-## The path-trade in math
+<details>
+<summary><b>Research foundation</b></summary>
 
-For a Yes contract bought at price `c` with our estimated probability `p`:
+| Theme | Anchor |
+|---|---|
+| Prediction-market efficiency | Wolfers and Zitzewitz (2004), NBER |
+| Manipulation persistence | arXiv 2503.03312 (2025): shocks visible for 60 days |
+| Path dependence in microstructure | arXiv 2503.00201 (2025) |
+| Bayesian price-volume inverse problem | arXiv 2601.18815 (2026) |
+| Kelly for binary outcomes | arXiv 2412.14144 |
+| Favorite-longshot bias | Levitt (2004); Whelan (2024) |
+| Orderbook information content | arXiv 1609.03471 |
+| LMSR mechanism | Hanson (2003) |
+| CLOB microstructure | SoK: Decentralized Prediction Markets (2025), arXiv 2510.15612 |
 
-- **Kelly fraction:** `f* = (p - c) / (1 - c)` (different from sports-Kelly because of unit-payoff structure)
-- **Expected log-growth:** `g(f*) = p·log(1 + f*·(1-c)/c) + (1-p)·log(1 - f*)`
-- **Fractional Kelly (default):** `f = 0.25 · f*` — captures ~75% of long-term growth with ~25% of variance.
+The annotated version is in [`docs/research/papers.md`](./docs/research/papers.md).
 
-A path-favorable trade is one where:
-- `p_estimated - c > threshold` (positive edge)
-- Recent path momentum agrees (price rising, not falling into our entry)
-- Flow features confirm (volume up, OB imbalance pro-Yes)
-- A 0.36 → 0.60 target zone has positive expected value even before considering eventual resolution
+</details>
 
-## Repo layout
+<details>
+<summary><b>Repository layout</b></summary>
 
 ```
 DriftEdge/
-├── README.md
-├── .env.example
-├── .gitignore
-├── pyproject.toml
-├── docs/
-│   ├── research/
-│   │   ├── papers.md
-│   │   ├── architecture.md
-│   │   └── data_sources.md
-│   └── decisions/
-├── src/
-│   └── driftedge/
-│       ├── __init__.py
-│       ├── config.py
-│       ├── obs.py
-│       ├── data/        # Polymarket adapter, persistence, normalizers
-│       ├── path/        # probability-path features
-│       ├── flow/        # volume/OB anomaly detection
-│       └── sizing/      # Kelly + fractional + slippage
+├── src/driftedge/
+│   ├── config.py, obs.py
+│   ├── data/        Polymarket and Kalshi adapters, persistence, normalizers
+│   ├── path/        probability-path features
+│   ├── flow/        volume and orderbook anomaly detection
+│   └── sizing/      Kelly, fractional Kelly, slippage
 ├── tests/
-├── logs/
-└── data/
+├── docs/research/   papers, architecture, data sources
+└── docs/decisions/  architecture decision records
 ```
 
-## Roadmap
+</details>
 
-- **M1 — Polymarket + Kalshi ingestion (week 1).** Pull active markets and orderbooks from both venues via their public read APIs; persist to Parquet; log every fetch.
-- **M2 — Path engine (week 2).** Price-time-series features per market: momentum, logit-vol, distance-to-entry-zone.
-- **M3 — Flow engine (week 3).** Volume z-scores, OB imbalance, large-trade detection. Adapt Chesney–Crameri–Mancini (2015) volume/OI logic to prediction-market trade flow.
-- **M4 — Sizing engine (week 4).** Kelly formula for prediction markets, fractional Kelly, slippage and fee modeling.
-- **M5 — Signal layer (week 5).** Combine path + flow + sizing into entry/exit/stop signals; log every decision; backtest on accumulated history.
-- **M6 — Cross-venue arbitrage.** Detect when Polymarket and Kalshi price the same event differently — exploit when spread exceeds combined slippage + withdrawal cost.
-- **M7 — Web UI (later).** Optional dashboard.
+**Risk and legal note.** This is research infrastructure, not a trading bot. Read-only market-data analysis is legal; acting on signals depends on each platform's terms and your jurisdiction. Polymarket's US accessibility has varied, so check your status before considering execution.
 
-## Risk / Legal note
+License: not yet chosen.
 
-This is **research infrastructure**, not a trading bot. Read-only market data analysis is universally legal. Whether to act on signals — and on which platform — depends on user-side terms of service and applicable regulation. Polymarket has had varying US accessibility; verify your status before considering execution.
+<br>
 
-## License
-
-TBD (likely MIT).
+<p align="center"><sub>Tanishk Yadav · MS Financial Engineering, New York University · <a href="https://www.tanishkyadav.me">tanishkyadav.me</a><br>Research software, not investment advice.</sub></p>
